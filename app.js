@@ -77,11 +77,30 @@ function parseRepo(qs) {
   if (!m) throw new Error(`"${repo}" is not a repo. Use owner/name or owner/name@ref.`);
   const [, owner, name, ref] = m;
   return {
-    base: `${CDN}${owner}/${name}${ref ? "@" + ref : ""}/`,
+    owner, name, ref: ref || null,
     local: false,
     label: `${owner}/${name}${ref ? "@" + ref : ""}`,
     link: `https://github.com/${owner}/${name}${ref ? "/tree/" + ref : ""}`,
   };
+}
+
+// jsDelivr caches unpinned and branch URLs for hours, so a fresh push wouldn't
+// show up. Ask GitHub which commit the branch (or HEAD) points to now, and load
+// that exact commit instead. Falls back to the unpinned URL if GitHub can't be reached.
+const GITHUB_API = "https://api.github.com/repos/";
+const resolvedCommits = new Map();   // label -> Promise<full sha | null>
+
+function resolveCommit(spec) {
+  if (spec.ref && /^[0-9a-f]{40}$/i.test(spec.ref)) return Promise.resolve(spec.ref.toLowerCase());
+  if (!resolvedCommits.has(spec.label)) {
+    const url = `${GITHUB_API}${spec.owner}/${spec.name}/commits/${encodeURIComponent(spec.ref || "HEAD")}`;
+    resolvedCommits.set(spec.label,
+      fetch(url, { headers: { Accept: "application/vnd.github.sha" }, credentials: "omit" })
+        .then((r) => (r.ok ? r.text() : null))
+        .then((t) => (t && /^[0-9a-f]{40}$/.test(t.trim()) ? t.trim() : null))
+        .catch(() => null));
+  }
+  return resolvedCommits.get(spec.label);
 }
 
 async function fetchText(url) {
@@ -96,12 +115,14 @@ function safePath(p) {
 }
 
 async function loadCollection(qs) {
-  const spec = parseRepo(qs) || {
-    base: new URL("examples/", location.href).href,
-    local: true,
-    label: "examples",
-    link: null,
-  };
+  let spec = parseRepo(qs);
+  if (spec) {
+    spec.commit = await resolveCommit(spec);
+    const version = spec.commit || spec.ref;
+    spec.base = `${CDN}${spec.owner}/${spec.name}${version ? "@" + version : ""}/`;
+  } else {
+    spec = { base: new URL("examples/", location.href).href, local: true, label: "examples", link: null, commit: null };
+  }
   if (collection && collection.base === spec.base) return collection;
   const text = await fetchText(spec.base + "flextiles.json");
   let manifest;
@@ -403,7 +424,10 @@ function setCrumb(entry) {
   if (collection) {
     const a = el("a", null, collection.local ? "examples" : collection.label);
     a.href = collection.link || linkFor({});
-    if (collection.link) { a.target = "_blank"; a.rel = "noopener"; a.title = "Source on GitHub"; }
+    if (collection.link) {
+      a.target = "_blank"; a.rel = "noopener";
+      a.title = "Source on GitHub" + (collection.commit ? ` (commit ${collection.commit.slice(0, 7)})` : "");
+    }
     else a.addEventListener("click", (e) => { e.preventDefault(); navigate({}); });
     crumb.append(a);
     if (entry) {
@@ -543,10 +567,13 @@ $("reset-params").addEventListener("click", () => {
 });
 
 $("copy-link").addEventListener("click", async () => {
+  if (!current) return;
   writeURL();
+  const pinned = collection && !collection.local && collection.commit && current.entry.source == null;
+  const link = location.origin + location.pathname + "?" + viewQuery(pinned);
   try {
-    await navigator.clipboard.writeText(location.href);
-    toast("Link copied");
+    await navigator.clipboard.writeText(link);
+    toast(pinned ? "Link copied, pinned to this version" : "Link copied");
   } catch {
     toast("Copy the address bar to share this view");
   }
@@ -724,17 +751,26 @@ $("zoom-reset").addEventListener("click", () => { Object.assign(view, DEFAULT_VI
 // URLs and navigation
 // ---------------------------------------------------------------------------
 
-function baseQuery() {
+// pin: replace the repo's branch with the exact commit being shown, so a shared
+// link keeps showing this version after later pushes.
+function baseQuery(pin = false) {
   const qs = new URLSearchParams(location.search);
   const out = new URLSearchParams();
   for (const k of ["repo", "user"]) if (qs.has(k)) out.set(k, qs.get(k));
+  if (pin && collection && !collection.local && collection.commit) {
+    out.delete("user");
+    out.set("repo", `${collection.owner}/${collection.name}@${collection.commit}`);
+  }
   return out;
 }
+
+// "/", "@" and "," are fine in a query string; keep repo=owner/name@ref and view=x,y,w readable.
+const query = (qs) => qs.toString().replace(/%2F/gi, "/").replace(/%40/g, "@").replace(/%2C/gi, ",");
 
 function linkFor({ t }) {
   const qs = baseQuery();
   if (t) qs.set("t", t);
-  const s = qs.toString();
+  const s = query(qs);
   return location.pathname + (s ? "?" + s : "");
 }
 
@@ -743,9 +779,8 @@ function navigate({ t }) {
   route();
 }
 
-function writeURL() {
-  if (!current) return;
-  const qs = baseQuery();
+function viewQuery(pin) {
+  const qs = baseQuery(pin);
   if (current.entry.source != null) qs.set("_local", "1");
   else qs.set("t", current.entry.id);
   const { info } = current.mod;
@@ -757,7 +792,12 @@ function writeURL() {
   if (view.cx !== DEFAULT_VIEW.cx || view.cy !== DEFAULT_VIEW.cy || view.width !== DEFAULT_VIEW.width) {
     qs.set("view", [view.cx, view.cy, view.width].map((x) => +x.toFixed(4)).join(","));
   }
-  history.replaceState(null, "", location.pathname + "?" + qs.toString());
+  return query(qs);
+}
+
+function writeURL() {
+  if (!current) return;
+  history.replaceState(null, "", location.pathname + "?" + viewQuery(false));
 }
 
 let urlTimer = null;
@@ -814,7 +854,7 @@ async function openLocal(file) {
   modules.delete("_local");
   const qs = baseQuery();
   qs.set("_local", "1");
-  history.pushState(null, "", location.pathname + "?" + qs.toString());
+  history.pushState(null, "", location.pathname + "?" + query(qs));
   showDetail(localEntry, null);
 }
 

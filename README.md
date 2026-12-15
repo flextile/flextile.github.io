@@ -12,6 +12,11 @@ a shareable URL.
 A collection is a repo with a `flextiles.json` manifest at its root. See the
 contract spec for the module and manifest formats.
 
+The viewer loads collections through jsDelivr. jsDelivr caches branch URLs for
+hours, so the viewer first asks GitHub's API which commit the branch points to,
+then loads that exact commit: a push shows up on the next page load. **Copy
+link** pins the commit too, so a shared link keeps showing the version you saw.
+
 ## Files
 
 | File | Role |
