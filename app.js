@@ -68,11 +68,18 @@ const modules = new Map();      // entry id -> Promise<{ key, info, text }>
 let localEntry = null;
 let localCounter = 0;
 
+// With no repo= or user=, show the project's own examples collection. When the
+// viewer runs on this computer (localhost), use the local copy in dev/examples
+// so it can be tested offline.
+const DEFAULT_REPO = "flextile/examples";
+const RUNNING_LOCALLY = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+
 function parseRepo(qs) {
   let repo = qs.get("repo");
   const user = qs.get("user");
   if (!repo && user) repo = `${user}/flextiles`;
-  if (!repo) return null;
+  if (!repo && RUNNING_LOCALLY) return null;
+  if (!repo) repo = DEFAULT_REPO;
   const m = repo.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)(?:@([A-Za-z0-9._\/-]+))?$/);
   if (!m) throw new Error(`"${repo}" is not a repo. Use owner/name or owner/name@ref.`);
   const [, owner, name, ref] = m;
@@ -121,7 +128,7 @@ async function loadCollection(qs) {
     const version = spec.commit || spec.ref;
     spec.base = `${CDN}${spec.owner}/${spec.name}${version ? "@" + version : ""}/`;
   } else {
-    spec = { base: new URL("examples/", location.href).href, local: true, label: "examples", link: null, commit: null };
+    spec = { base: new URL("dev/examples/", location.href).href, local: true, label: "local examples", link: null, commit: null };
   }
   if (collection && collection.base === spec.base) return collection;
   const text = await fetchText(spec.base + "flextiles.json");
@@ -422,7 +429,7 @@ function setCrumb(entry) {
   if (!collection && !entry) return;
   if (entry && entry.source != null) { crumb.textContent = "local file"; return; }
   if (collection) {
-    const a = el("a", null, collection.local ? "examples" : collection.label);
+    const a = el("a", null, collection.label);
     a.href = collection.link || linkFor({});
     if (collection.link) {
       a.target = "_blank"; a.rel = "noopener";

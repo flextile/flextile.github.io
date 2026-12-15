@@ -4,7 +4,7 @@ A viewer for flextiles: tilings with parameters. It shows a gallery of a
 collection, and each flextile with sliders, presets, pan and zoom. Every view has
 a shareable URL.
 
-- `https://flextile.github.io/` shows the bundled examples.
+- `https://flextile.github.io/` shows the [flextile/examples](https://github.com/flextile/examples) collection.
 - `https://flextile.github.io/?repo=owner/name` shows the collection in that GitHub repo.
 - `https://flextile.github.io/?repo=owner/name@v1` pins a tag, branch or commit.
 - `https://flextile.github.io/?user=owner` is short for `?repo=owner/flextiles`.
@@ -24,7 +24,7 @@ link** pins the commit too, so a shared link keeps showing the version you saw.
 | `index.html`, `style.css` | The page. |
 | `app.js` | Viewer: manifest loading, gallery, controls, drawing, chunk cache, URLs. |
 | `sandbox.html` | Runs flextile code, isolated from the viewer. |
-| `examples/` | The bundled example collection. |
+| `dev/examples/` | A copy of flextile/examples, used only when the viewer runs on localhost, for offline testing. |
 
 ## Security model
 
@@ -48,7 +48,8 @@ Any static server works, for example:
 
     python3 -m http.server 8000
 
-then open <http://localhost:8000/>.
+then open <http://localhost:8000/>. On localhost the viewer shows the copy in
+`dev/examples/` unless you add `?repo=...`.
 
 ## Deploying
 
