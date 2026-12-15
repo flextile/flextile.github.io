@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://cdn.jsdelivr.net data: blob:; connect-src 'self' https://cdn.jsdelivr.net; frame-src 'self'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>flextile</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="./" id="home">flextile</a>
+  <span class="crumb" id="crumb"></span>
+  <span class="spacer"></span>
+  <button id="open-file" title="Open a flextile module from your computer">Open file…</button>
+  <input type="file" id="file-input" accept=".js,.mjs,text/javascript" hidden>
+</header>
+
+<main id="gallery" class="gallery" hidden>
+  <section class="intro">
+    <h1 id="coll-title"></h1>
+    <p class="by" id="coll-author"></p>
+    <p id="coll-desc"></p>
+  </section>
+  <div class="grid" id="grid"></div>
+</main>
+
+<main id="detail" class="detail" hidden>
+  <div class="stage" id="stage">
+    <canvas id="canvas"></canvas>
+    <div class="zoom">
+      <button id="zoom-in" title="Zoom in">+</button>
+      <button id="zoom-out" title="Zoom out">−</button>
+      <button id="zoom-reset" title="Reset view">⟲</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+  <aside class="panel">
+    <h2 id="ft-title"></h2>
+    <p class="by" id="ft-author"></p>
+    <div class="error" id="ft-error" hidden></div>
+    <div id="controls"></div>
+    <div class="row" id="preset-row" hidden>
+      <label for="presets">Preset</label>
+      <select id="presets"></select>
+    </div>
+    <div class="actions">
+      <button id="reset-params">Reset parameters</button>
+      <button id="copy-link">Copy link</button>
+    </div>
+    <details id="desc-box" open hidden>
+      <summary>Construction</summary>
+      <pre id="ft-desc"></pre>
+    </details>
+  </aside>
+</main>
+
+<div class="message" id="message" hidden></div>
+
+<iframe id="sandbox" src="sandbox.html" sandbox="allow-scripts" title="flextile sandbox" hidden></iframe>
+<script type="module" src="app.js"></script>
+</body>
+</html>

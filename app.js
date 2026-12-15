@@ -1,0 +1,834 @@
+// flextile viewer (contract v0.1)
+//
+// This page never runs flextile code itself. Modules run in sandbox.html, an
+// opaque-origin iframe, each in its own worker. This page only fetches data
+// (the manifest and source text), draws polygons, and keeps state in the URL.
+
+const CDN = "https://cdn.jsdelivr.net/gh/";
+const RESERVED = new Set(["repo", "user", "t", "preset", "theme", "embed", "view"]);
+const PALETTE = ["#e07a5f", "#3d405b", "#81b29a", "#f2cc8f", "#6d597a", "#9cc5d9",
+                 "#c9867b", "#5f7f6b", "#e9b872", "#8d99ae", "#b56576", "#a3c4a5"];
+const DEFAULT_VIEW = { cx: 0, cy: 0, width: 12 };
+const MIN_WIDTH = 0.5;
+const MAX_WIDTH = 150;
+const DEFAULT_MARGIN = 2;   // used when a module does not declare meta.maxTileSize
+const MAX_IN_FLIGHT = 2;
+const CACHE_LIMIT = 600;    // chunks
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+
+// ---------------------------------------------------------------------------
+// Host: messages to and from the sandbox
+// ---------------------------------------------------------------------------
+
+class Host {
+  constructor(iframe) {
+    this.iframe = iframe;
+    this.nextId = 1;
+    this.calls = new Map();
+    this.ready = new Promise((resolve) => { this.markReady = resolve; });
+    window.addEventListener("message", (e) => {
+      if (e.source !== iframe.contentWindow) return;
+      const m = e.data;
+      if (!m) return;
+      if (m.ready) { this.markReady(); return; }
+      const call = this.calls.get(m.id);
+      if (!call) return;
+      this.calls.delete(m.id);
+      if (m.ok) call.resolve(m); else call.reject(new Error(m.error));
+    });
+    // The sandbox announces itself when it starts; ping in case we missed it.
+    const ping = setInterval(() => iframe.contentWindow?.postMessage({ type: "ping", key: "" }, "*"), 200);
+    this.ready.then(() => clearInterval(ping));
+  }
+  async call(msg) {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.calls.set(id, { resolve, reject });
+      this.iframe.contentWindow.postMessage({ ...msg, id }, "*");
+    });
+  }
+}
+
+const host = new Host($("sandbox"));
+
+// ---------------------------------------------------------------------------
+// Collections and modules
+// ---------------------------------------------------------------------------
+
+let collection = null;          // { base, local, label, link, manifest, entries }
+const modules = new Map();      // entry id -> Promise<{ key, info, text }>
+let localEntry = null;
+let localCounter = 0;
+
+function parseRepo(qs) {
+  let repo = qs.get("repo");
+  const user = qs.get("user");
+  if (!repo && user) repo = `${user}/flextiles`;
+  if (!repo) return null;
+  const m = repo.match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)(?:@([A-Za-z0-9._\/-]+))?$/);
+  if (!m) throw new Error(`"${repo}" is not a repo. Use owner/name or owner/name@ref.`);
+  const [, owner, name, ref] = m;
+  return {
+    base: `${CDN}${owner}/${name}${ref ? "@" + ref : ""}/`,
+    local: false,
+    label: `${owner}/${name}${ref ? "@" + ref : ""}`,
+    link: `https://github.com/${owner}/${name}${ref ? "/tree/" + ref : ""}`,
+  };
+}
+
+async function fetchText(url) {
+  const res = await fetch(url, { credentials: "omit" });
+  if (!res.ok) throw new Error(`${url} returned ${res.status}`);
+  return res.text();
+}
+
+function safePath(p) {
+  return typeof p === "string" && p.length > 0 && !p.startsWith("/") && !/^[a-z]+:/i.test(p) &&
+         !p.split("/").includes("..");
+}
+
+async function loadCollection(qs) {
+  const spec = parseRepo(qs) || {
+    base: new URL("examples/", location.href).href,
+    local: true,
+    label: "examples",
+    link: null,
+  };
+  if (collection && collection.base === spec.base) return collection;
+  const text = await fetchText(spec.base + "flextiles.json");
+  let manifest;
+  try { manifest = JSON.parse(text); } catch (err) { throw new Error(`flextiles.json is not valid JSON: ${err.message}`); }
+  const entries = (Array.isArray(manifest.flextiles) ? manifest.flextiles : []).filter((e) =>
+    e && typeof e.id === "string" && /^[a-z0-9-]+$/.test(e.id) && safePath(e.file) && /\.m?js$/.test(e.file));
+  modules.clear();
+  collection = { ...spec, manifest, entries };
+  return collection;
+}
+
+function loadModule(entry) {
+  if (modules.has(entry.id)) return modules.get(entry.id);
+  const promise = (async () => {
+    let text = entry.source ?? null;
+    const url = entry.source != null ? null : collection.base + entry.file;
+    // Local collections are on this site, so send the source text; the sandbox has
+    // an opaque origin and can't import same-site URLs that lack CORS headers.
+    // Remote collections are imported by URL so relative imports keep working.
+    if (text == null && collection.local) text = await fetchText(url);
+    const key = entry.source != null ? `local:${++localCounter}` : `m:${entry.id}`;
+    const [info, fetched] = await Promise.all([
+      host.call({ type: "load", key, url: text == null ? url : undefined, source: text ?? undefined }),
+      text == null ? fetchText(url).catch(() => null) : Promise.resolve(text),
+    ]);
+    return { key, info, text: fetched };
+  })();
+  promise.catch(() => modules.delete(entry.id));
+  modules.set(entry.id, promise);
+  return promise;
+}
+
+function leadingComment(text) {
+  if (!text) return null;
+  const m = text.match(/^\s*\/\*([\s\S]*?)\*\//);
+  if (!m) return null;
+  let lines = m[1].replace(/^\*/, "").split("\n");
+  // Strip a leading " * " from every line when the comment is written in that style.
+  const body = lines.filter((l) => l.trim());
+  if (body.length && body.every((l) => /^\s*\*/.test(l))) lines = lines.map((l) => l.replace(/^\s*\* ?/, ""));
+  const body2 = lines.join("\n").trim();
+  if (!body2) return null;
+  // Reflow hard-wrapped prose: join lines within a paragraph, but keep lines
+  // that look deliberately laid out (indented, list items, or very short).
+  return body2.split(/\n\s*\n/).map((para) => para.split("\n").reduce((out, line, i, all) => {
+    if (i === 0) return line;
+    const prev = all[i - 1];
+    const keep = /^\s/.test(line) || /^\s*([-*•]|\d+[.)])\s/.test(line) || prev.trim().length < 40;
+    return out + (keep ? "\n" : " ") + line.trim();
+  }, "")).join("\n\n");
+}
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+function defaults(params) {
+  const out = {};
+  for (const [k, d] of Object.entries(params)) out[k] = coerce(d, d.value);
+  return out;
+}
+
+function range(d) {
+  if (d.type === "angle") return [d.min ?? 0, d.max ?? 360];
+  return [d.min, d.max];
+}
+
+function coerce(d, v) {
+  switch (d.type) {
+    case "number":
+    case "angle": {
+      const [lo, hi] = range(d);
+      let x = Number(v);
+      if (v === "" || v == null || !Number.isFinite(x)) x = Number(d.value);
+      return Math.min(hi, Math.max(lo, x));
+    }
+    case "integer": {
+      let x = Math.round(Number(v));
+      if (v === "" || v == null || !Number.isFinite(x)) x = Math.round(Number(d.value));
+      return Math.min(d.max, Math.max(d.min, x));
+    }
+    case "boolean":
+      if (v === true || v === "true" || v === "1") return true;
+      if (v === false || v === "false" || v === "0") return false;
+      return !!d.value;
+    case "choice":
+      return Array.isArray(d.options) && d.options.includes(v) ? v : d.value;
+    default:
+      return v ?? d.value;
+  }
+}
+
+function withValues(params, base, overrides) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(overrides || {})) if (k in params) out[k] = coerce(params[k], v);
+  return out;
+}
+
+const keyOf = (values) => JSON.stringify(Object.keys(values).sort().map((k) => [k, values[k]]));
+
+// ---------------------------------------------------------------------------
+// Geometry: packed results to Path2D, drawing
+// ---------------------------------------------------------------------------
+
+function buildShape(r) {
+  const byClass = new Map();
+  const outline = new Path2D();
+  let v = 0, ri = 0;
+  for (let t = 0; t < r.count; t++) {
+    let path = byClass.get(r.cls[t]);
+    if (!path) { path = new Path2D(); byClass.set(r.cls[t], path); }
+    for (let q = 0; q < r.tileRings[t]; q++) {
+      const n = r.ringLen[ri++];
+      const x0 = r.coords[2 * v], y0 = r.coords[2 * v + 1];
+      path.moveTo(x0, y0); outline.moveTo(x0, y0);
+      for (let j = 1; j < n; j++) {
+        const x = r.coords[2 * (v + j)], y = r.coords[2 * (v + j) + 1];
+        path.lineTo(x, y); outline.lineTo(x, y);
+      }
+      path.closePath(); outline.closePath();
+      v += n;
+    }
+  }
+  let lines = null;
+  if (r.lineLen.length) {
+    lines = new Path2D();
+    let lv = 0;
+    for (const n of r.lineLen) {
+      lines.moveTo(r.lineCoords[2 * lv], r.lineCoords[2 * lv + 1]);
+      for (let j = 1; j < n; j++) lines.lineTo(r.lineCoords[2 * (lv + j)], r.lineCoords[2 * (lv + j) + 1]);
+      lv += n;
+    }
+  }
+  return { byClass, outline, lines, count: r.count };
+}
+
+function paletteFor(info) {
+  const p = info && info.meta && info.meta.palette;
+  return Array.isArray(p) && p.length && p.every((c) => typeof c === "string") ? p : PALETTE;
+}
+
+function drawShape(ctx, shape, palette, pxPerUnit) {
+  for (const [c, path] of shape.byClass) {
+    ctx.fillStyle = palette[c % palette.length];
+    ctx.fill(path, "evenodd");
+  }
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(28, 27, 25, 0.85)";
+  ctx.lineWidth = 0.9 / pxPerUnit;
+  ctx.stroke(shape.outline);
+  if (shape.lines) {
+    ctx.strokeStyle = "rgba(28, 27, 25, 0.95)";
+    ctx.lineWidth = 1.6 / pxPerUnit;
+    ctx.stroke(shape.lines);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gallery
+// ---------------------------------------------------------------------------
+
+async function showGallery() {
+  $("detail").hidden = true;
+  $("gallery").hidden = false;
+  stopDetail();
+  const m = collection.manifest;
+  $("coll-title").textContent = m.title || collection.label;
+  $("coll-author").textContent = m.author ? `by ${m.author}` : "";
+  $("coll-desc").textContent = m.description || "";
+  setCrumb();
+  document.title = `${m.title || collection.label} · flextile`;
+
+  const grid = $("grid");
+  grid.replaceChildren();
+  if (!collection.entries.length) grid.append(el("p", "loading", "This collection lists no flextiles."));
+  for (const entry of collection.entries) {
+    const card = el("a", "card");
+    card.href = linkFor({ t: entry.id });
+    card.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+      e.preventDefault();
+      navigate({ t: entry.id });
+    });
+    const meta = el("div", "meta");
+    const h = el("h3", null, entry.title || entry.id);
+    const p = el("p");
+    meta.append(h, p);
+    if (entry.thumbnail && safePath(entry.thumbnail)) {
+      const img = el("img");
+      img.alt = "";
+      img.src = collection.base + entry.thumbnail;
+      card.append(img, meta);
+    } else {
+      const canvas = el("canvas");
+      card.append(canvas, meta);
+      renderThumbnail(entry, canvas).catch((err) => {
+        p.className = "err";
+        p.textContent = `Error: ${err.message}`;
+      });
+    }
+    grid.append(card);
+    loadModule(entry).then(({ info }) => {
+      if (!entry.title && info.meta.title) h.textContent = info.meta.title;
+      if (!p.textContent && info.meta.description) p.textContent = info.meta.description;
+    }).catch(() => {});
+  }
+}
+
+async function renderThumbnail(entry, canvas) {
+  const { key, info } = await loadModule(entry);
+  const values = withValues(info.params, defaults(info.params), entry.view);
+  const W = 320, H = 200, width = 12.8, height = width * H / W;
+  const r = await host.call({ type: "tiles", key, p: values,
+    rect: { xmin: -width / 2, ymin: -height / 2, xmax: width / 2, ymax: height / 2, detail: width / W } });
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  const s = W / width;
+  ctx.setTransform(dpr * s, 0, 0, -dpr * s, dpr * W / 2, dpr * H / 2);
+  drawShape(ctx, buildShape(r), paletteFor(info), s);
+}
+
+// ---------------------------------------------------------------------------
+// Detail view
+// ---------------------------------------------------------------------------
+
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+let current = null;   // { entry, mod, values, defaults, key, error, mts, mtsKey, mtsPending }
+const view = { ...DEFAULT_VIEW };
+const cache = new Map();    // `${paramsKey}|${level}|${i}|${j}` -> shape
+const latest = new Map();   // `${level}|${i}|${j}` -> most recent shape at that place, any params
+const failed = new Set();
+const requested = new Set();
+let wanted = [];
+let inFlight = 0;
+let drawQueued = false;
+
+function stopDetail() {
+  current = null;
+  cache.clear(); latest.clear(); failed.clear(); wanted = [];
+}
+
+async function showDetail(entry, qs) {
+  $("gallery").hidden = true;
+  $("detail").hidden = false;
+  stopDetail();
+  setCrumb(entry);
+  $("ft-title").textContent = entry.title || entry.id;
+  $("ft-author").textContent = "";
+  $("controls").replaceChildren(el("p", "loading", "Loading…"));
+  showError(null);
+  $("desc-box").hidden = true;
+
+  let mod;
+  try {
+    mod = await loadModule(entry);
+  } catch (err) {
+    $("controls").replaceChildren();
+    showError(`Could not load this flextile.\n${err.message}`);
+    return;
+  }
+  const { info } = mod;
+  const title = entry.title || info.meta.title || entry.id;
+  $("ft-title").textContent = title;
+  document.title = `${title} · flextile`;
+  const author = info.meta.author || (collection && collection.manifest.author);
+  $("ft-author").textContent = author ? `by ${author}` : "";
+
+  const desc = leadingComment(mod.text);
+  $("desc-box").hidden = !desc;
+  $("ft-desc").textContent = desc || "";
+
+  const base = defaults(info.params);
+  let values = withValues(info.params, base, entry.view);
+  const urlValues = {};
+  if (qs) {
+    const preset = qs.get("preset");
+    if (preset && info.presets[preset]) values = withValues(info.params, base, info.presets[preset]);
+    for (const [k, v] of qs) if (!RESERVED.has(k) && !k.startsWith("_") && k in info.params) urlValues[k] = v;
+    values = withValues(info.params, values, urlValues);
+    const vparts = (qs.get("view") || "").split(",").map(Number);
+    if (vparts.length === 3 && vparts.every(Number.isFinite)) {
+      Object.assign(view, { cx: vparts[0], cy: vparts[1], width: clampWidth(vparts[2]) });
+    } else Object.assign(view, DEFAULT_VIEW);
+  } else Object.assign(view, DEFAULT_VIEW);
+
+  current = { entry, mod, values, defaults: base, key: keyOf(values), error: null,
+              palette: paletteFor(info), mts: null, mtsKey: null, mtsPending: false };
+  buildControls(info);
+  requestDraw();
+}
+
+function setCrumb(entry) {
+  const crumb = $("crumb");
+  crumb.replaceChildren();
+  if (!collection && !entry) return;
+  if (entry && entry.source != null) { crumb.textContent = "local file"; return; }
+  if (collection) {
+    const a = el("a", null, collection.local ? "examples" : collection.label);
+    a.href = collection.link || linkFor({});
+    if (collection.link) { a.target = "_blank"; a.rel = "noopener"; a.title = "Source on GitHub"; }
+    else a.addEventListener("click", (e) => { e.preventDefault(); navigate({}); });
+    crumb.append(a);
+    if (entry) {
+      crumb.append(" / ");
+      const back = el("a", null, "gallery");
+      back.href = linkFor({});
+      back.addEventListener("click", (e) => { e.preventDefault(); navigate({}); });
+      crumb.append(back);
+    }
+  }
+}
+
+function showError(msg) {
+  const box = $("ft-error");
+  box.hidden = !msg;
+  box.textContent = msg || "";
+}
+
+// ---- Controls -------------------------------------------------------------
+
+const controlUpdaters = [];
+
+function buildControls(info) {
+  const box = $("controls");
+  box.replaceChildren();
+  controlUpdaters.length = 0;
+  let group = null;
+  for (const [key, d] of Object.entries(info.params)) {
+    if ((d.group || null) !== group) {
+      group = d.group || null;
+      if (group) box.append(el("div", "group-title", group));
+    }
+    box.append(makeControl(key, d));
+  }
+  if (!Object.keys(info.params).length) box.append(el("p", "by", "This flextile has no parameters."));
+
+  const presets = Object.keys(info.presets || {});
+  $("preset-row").hidden = !presets.length;
+  const sel = $("presets");
+  sel.replaceChildren(el("option", null, "Choose a preset…"));
+  sel.firstChild.value = "";
+  for (const name of presets) {
+    const o = el("option", null, name);
+    o.value = name;
+    sel.append(o);
+  }
+}
+
+function formatValue(d, v) {
+  if (d.type === "integer") return String(v);
+  if (d.type === "angle") return `${+v.toFixed(1)}°`;
+  const span = d.max - d.min;
+  const digits = span >= 100 ? 1 : span >= 10 ? 2 : 3;
+  return v.toFixed(digits);
+}
+
+function makeControl(key, d) {
+  const label = d.label || key;
+  if (d.type === "boolean") {
+    const row = el("div", "row check");
+    const lab = el("label");
+    const input = el("input");
+    input.type = "checkbox";
+    lab.append(input, label);
+    if (d.help) lab.title = d.help;
+    row.append(lab);
+    input.addEventListener("change", () => setValue(key, input.checked));
+    controlUpdaters.push(() => { input.checked = current.values[key]; });
+    controlUpdaters.at(-1)();
+    return row;
+  }
+  if (d.type === "choice") {
+    const row = el("div", "row");
+    const lab = el("label", null, label);
+    const sel = el("select");
+    for (const o of d.options || []) { const opt = el("option", null, o); opt.value = o; sel.append(opt); }
+    if (d.help) lab.title = d.help;
+    row.append(lab, sel);
+    sel.addEventListener("change", () => setValue(key, sel.value));
+    controlUpdaters.push(() => { sel.value = current.values[key]; });
+    controlUpdaters.at(-1)();
+    return row;
+  }
+  // number, integer, angle
+  const row = el("div", "row");
+  const lab = el("label");
+  const name = el("span", null, label);
+  const val = el("span", "value");
+  lab.append(name, val);
+  if (d.help) lab.title = d.help;
+  const input = el("input");
+  input.type = "range";
+  const [lo, hi] = range(d);
+  input.min = lo; input.max = hi;
+  input.step = d.type === "integer" ? 1 : (d.step ?? (d.type === "angle" ? 0.5 : "any"));
+  row.append(lab, input);
+  input.addEventListener("input", () => setValue(key, input.value));
+  controlUpdaters.push(() => {
+    input.value = current.values[key];
+    val.textContent = formatValue(d, current.values[key]);
+  });
+  controlUpdaters.at(-1)();
+  return row;
+}
+
+function syncControls() { for (const f of controlUpdaters) f(); }
+
+function setValue(key, raw) {
+  const d = current.mod.info.params[key];
+  current.values = { ...current.values, [key]: coerce(d, raw) };
+  $("presets").value = "";
+  paramsChanged();
+}
+
+function paramsChanged() {
+  current.key = keyOf(current.values);
+  current.error = null;
+  showError(null);
+  syncControls();
+  scheduleURL();
+  requestDraw();
+}
+
+$("presets").addEventListener("change", (e) => {
+  const name = e.target.value;
+  if (!current || !name) return;
+  const { info } = current.mod;
+  current.values = withValues(info.params, current.defaults, info.presets[name]);
+  paramsChanged();
+  $("presets").value = name;
+});
+
+$("reset-params").addEventListener("click", () => {
+  if (!current) return;
+  current.values = withValues(current.mod.info.params, current.defaults, current.entry.view);
+  paramsChanged();
+});
+
+$("copy-link").addEventListener("click", async () => {
+  writeURL();
+  try {
+    await navigator.clipboard.writeText(location.href);
+    toast("Link copied");
+  } catch {
+    toast("Copy the address bar to share this view");
+  }
+});
+
+// ---- Drawing and chunk requests -----------------------------------------------
+
+function requestDraw() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => { drawQueued = false; draw(); });
+}
+
+new ResizeObserver(requestDraw).observe(canvas);
+
+function clampWidth(w) { return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, w)); }
+
+function margin(farthest) {
+  const m = current.mod.info.maxTileSize;
+  if (typeof m === "number" && m > 0) return m;
+  if (m !== "function") return DEFAULT_MARGIN;
+  const r = Math.ceil(farthest);
+  const mkey = `${current.key}|${r}`;
+  if (current.mtsKey !== mkey && !current.mtsPending) {
+    const c = current;
+    c.mtsPending = true;
+    host.call({ type: "maxTileSize", key: c.mod.key, p: c.values, r })
+      .then((res) => { const v = Number(res.value); c.mts = v > 0 ? v : DEFAULT_MARGIN; c.mtsKey = mkey; })
+      .catch((err) => { c.mts = DEFAULT_MARGIN; c.mtsKey = mkey; console.warn(err); })
+      .finally(() => { c.mtsPending = false; requestDraw(); });
+  }
+  return current.mts ?? DEFAULT_MARGIN;
+}
+
+function draw() {
+  if (!current) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (!W || !H) return;
+  if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  }
+  const s = W / view.width;           // pixels per unit
+  const halfW = W / 2 / s, halfH = H / 2 / s;
+  const xmin = view.cx - halfW, xmax = view.cx + halfW, ymin = view.cy - halfH, ymax = view.cy + halfH;
+
+  // Chunk size: a power of two, about a quarter of the larger screen dimension.
+  const level = Math.ceil(Math.log2(Math.max(halfW, halfH) * 2 / 4));
+  const C = 2 ** level;
+  const farthest = Math.hypot(Math.max(Math.abs(xmin), Math.abs(xmax)), Math.max(Math.abs(ymin), Math.abs(ymax))) + C;
+  const M = margin(farthest);
+  const i0 = Math.floor((xmin - M) / C), i1 = Math.floor((xmax + M) / C);
+  const j0 = Math.floor((ymin - M) / C), j1 = Math.floor((ymax + M) / C);
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(dpr * s, 0, 0, -dpr * s, dpr * (W / 2 - view.cx * s), dpr * (H / 2 + view.cy * s));
+
+  const missing = [];
+  let shown = 0, stale = 0;
+  for (let i = i0; i <= i1; i++) {
+    for (let j = j0; j <= j1; j++) {
+      const pos = `${level}|${i}|${j}`;
+      const key = `${current.key}|${pos}`;
+      let shape = cache.get(key);
+      if (shape) {
+        cache.delete(key); cache.set(key, shape);   // keep recently used chunks
+      } else {
+        if (!failed.has(key)) missing.push({ key, pos, i, j, level, C, d: Math.hypot((i + 0.5) * C - view.cx, (j + 0.5) * C - view.cy) });
+        shape = latest.get(pos);
+        if (shape) stale++;
+      }
+      if (shape) { drawShape(ctx, shape, current.palette, s); shown += shape.count; }
+    }
+  }
+
+  missing.sort((a, b) => a.d - b.d);
+  wanted = missing;
+  pump();
+
+  const busy = wanted.length + inFlight > 0;
+  $("status").textContent = `${shown.toLocaleString()} tiles${busy || stale ? " · computing…" : ""}`;
+}
+
+function pump() {
+  while (inFlight < MAX_IN_FLIGHT && wanted.length) {
+    const job = wanted.shift();
+    if (cache.has(job.key) || requested.has(job.key) || failed.has(job.key)) continue;
+    const c = current;
+    requested.add(job.key);
+    inFlight++;
+    const rect = { xmin: job.i * job.C, ymin: job.j * job.C, xmax: (job.i + 1) * job.C, ymax: (job.j + 1) * job.C,
+                   detail: job.C / 256 };
+    host.call({ type: "tiles", key: c.mod.key, p: c.values, rect })
+      .then((r) => {
+        if (c !== current) return;
+        const shape = buildShape(r);
+        cache.set(job.key, shape);
+        if (job.key.startsWith(c.key + "|")) latest.set(job.pos, shape);
+        while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+      })
+      .catch((err) => {
+        if (c !== current) return;
+        failed.add(job.key);
+        if (!c.error) { c.error = err.message; showError(err.message); }
+      })
+      .finally(() => {
+        requested.delete(job.key);
+        inFlight--;
+        requestDraw();
+      });
+  }
+}
+
+// ---- Pan and zoom --------------------------------------------------------------
+
+function zoomAt(px, py, factor) {
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  const s = W / view.width;
+  const wx = view.cx + (px - W / 2) / s;
+  const wy = view.cy - (py - H / 2) / s;
+  view.width = clampWidth(view.width * factor);
+  const s2 = W / view.width;
+  view.cx = wx - (px - W / 2) / s2;
+  view.cy = wy + (py - H / 2) / s2;
+  scheduleURL();
+  requestDraw();
+}
+
+const pointers = new Map();
+let pinchDist = null;
+
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  canvas.classList.add("dragging");
+  pinchDist = null;
+});
+canvas.addEventListener("pointermove", (e) => {
+  const p = pointers.get(e.pointerId);
+  if (!p) return;
+  const s = canvas.clientWidth / view.width;
+  if (pointers.size === 1) {
+    view.cx -= (e.offsetX - p.x) / s;
+    view.cy += (e.offsetY - p.y) / s;
+    p.x = e.offsetX; p.y = e.offsetY;
+    scheduleURL();
+    requestDraw();
+  } else if (pointers.size === 2) {
+    p.x = e.offsetX; p.y = e.offsetY;
+    const [a, b] = [...pointers.values()];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchDist) zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, pinchDist / dist);
+    pinchDist = dist;
+  }
+});
+const endPointer = (e) => {
+  pointers.delete(e.pointerId);
+  pinchDist = null;
+  if (!pointers.size) canvas.classList.remove("dragging");
+};
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  zoomAt(e.offsetX, e.offsetY, Math.exp(e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}, { passive: false });
+
+$("zoom-in").addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1 / 1.5));
+$("zoom-out").addEventListener("click", () => zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, 1.5));
+$("zoom-reset").addEventListener("click", () => { Object.assign(view, DEFAULT_VIEW); scheduleURL(); requestDraw(); });
+
+// ---------------------------------------------------------------------------
+// URLs and navigation
+// ---------------------------------------------------------------------------
+
+function baseQuery() {
+  const qs = new URLSearchParams(location.search);
+  const out = new URLSearchParams();
+  for (const k of ["repo", "user"]) if (qs.has(k)) out.set(k, qs.get(k));
+  return out;
+}
+
+function linkFor({ t }) {
+  const qs = baseQuery();
+  if (t) qs.set("t", t);
+  const s = qs.toString();
+  return location.pathname + (s ? "?" + s : "");
+}
+
+function navigate({ t }) {
+  history.pushState(null, "", linkFor({ t }));
+  route();
+}
+
+function writeURL() {
+  if (!current) return;
+  const qs = baseQuery();
+  if (current.entry.source != null) qs.set("_local", "1");
+  else qs.set("t", current.entry.id);
+  const { info } = current.mod;
+  const start = withValues(info.params, current.defaults, current.entry.view);
+  for (const [k, v] of Object.entries(current.values)) {
+    if (v === start[k]) continue;
+    qs.set(k, typeof v === "number" ? String(+v.toFixed(6)) : String(v));
+  }
+  if (view.cx !== DEFAULT_VIEW.cx || view.cy !== DEFAULT_VIEW.cy || view.width !== DEFAULT_VIEW.width) {
+    qs.set("view", [view.cx, view.cy, view.width].map((x) => +x.toFixed(4)).join(","));
+  }
+  history.replaceState(null, "", location.pathname + "?" + qs.toString());
+}
+
+let urlTimer = null;
+function scheduleURL() {
+  clearTimeout(urlTimer);
+  urlTimer = setTimeout(writeURL, 300);
+}
+
+function toast(text) {
+  const m = $("message");
+  m.textContent = text;
+  m.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { m.hidden = true; }, 2200);
+}
+
+async function route() {
+  const qs = new URLSearchParams(location.search);
+  if (qs.has("_local")) {
+    if (localEntry) return showDetail(localEntry, qs);
+    toast("Local files aren't kept after a reload. Open the file again.");
+  }
+  try {
+    await loadCollection(qs);
+  } catch (err) {
+    collection = null;
+    $("detail").hidden = true;
+    $("gallery").hidden = false;
+    $("coll-title").textContent = "Couldn't load this collection";
+    $("coll-author").textContent = "";
+    $("coll-desc").textContent = err.message;
+    $("grid").replaceChildren();
+    setCrumb();
+    return;
+  }
+  const t = qs.get("t");
+  const entry = t && collection.entries.find((e) => e.id === t);
+  if (entry) showDetail(entry, qs);
+  else {
+    if (t) toast(`No flextile called "${t}" in this collection`);
+    showGallery();
+  }
+}
+
+window.addEventListener("popstate", route);
+
+// ---------------------------------------------------------------------------
+// Local files, for developing a flextile before it is in a repo
+// ---------------------------------------------------------------------------
+
+async function openLocal(file) {
+  const source = await file.text();
+  localEntry = { id: "_local", title: file.name.replace(/\.m?js$/, ""), source };
+  modules.delete("_local");
+  const qs = baseQuery();
+  qs.set("_local", "1");
+  history.pushState(null, "", location.pathname + "?" + qs.toString());
+  showDetail(localEntry, null);
+}
+
+$("open-file").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) openLocal(f);
+});
+document.addEventListener("dragover", (e) => { e.preventDefault(); });
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = [...(e.dataTransfer?.files || [])].find((f) => /\.m?js$/.test(f.name));
+  if (f) openLocal(f);
+});
+
+route();

@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<!--
+  Flextile sandbox.
+
+  The viewer loads this page in <iframe sandbox="allow-scripts">, without
+  allow-same-origin, so it runs on an opaque origin with no access to the
+  viewer's page, storage or cookies. Each flextile module runs in its own
+  classic Web Worker created here, which loads the module with import(), so a slow or broken module can be stopped
+  without affecting the rest of the page.
+
+  Messages from the viewer:
+    { type: "load",  key, id, url? , source? }   load a module (by URL, or from source text)
+    { type: "tiles", key, id, p, rect }           call tiles(p, rect)
+    { type: "maxTileSize", key, id, p, r }        call meta.maxTileSize(p, r) when it is a function
+    { type: "unload", key }                       stop the module's worker
+  Every reply is { key, id, ok, ... } or { key, id, ok: false, error }.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' blob: data: https://cdn.jsdelivr.net; worker-src blob:; connect-src https://cdn.jsdelivr.net">
+</head>
+<body>
+<script id="worker-source" type="text/plain">
+// ---- Runs inside the module worker -------------------------------------------
+const LIMIT_TILES = 50000;
+const LIMIT_VERTICES = 500000;
+let mod = null;
+
+function plainMeta(meta) {
+  const out = {};
+  for (const [k, v] of Object.entries(meta || {})) {
+    if (typeof v !== "function") out[k] = v;
+  }
+  return out;
+}
+
+function checkPoint(q, what) {
+  if (!Array.isArray(q) || q.length < 2 || !Number.isFinite(q[0]) || !Number.isFinite(q[1])) {
+    throw new Error(what + " has a vertex that is not a pair of finite numbers");
+  }
+}
+
+// Flatten the result into typed arrays so it can be transferred, not copied.
+function pack(res) {
+  if (!res || !Array.isArray(res.tiles)) throw new Error("tiles() must return an object with a tiles array");
+  const tiles = res.tiles;
+  if (tiles.length > LIMIT_TILES) throw new Error(`tiles() returned ${tiles.length} tiles; the limit is ${LIMIT_TILES}. Try zooming in.`);
+  let nRings = 0, nVerts = 0;
+  for (let t = 0; t < tiles.length; t++) {
+    const tile = tiles[t];
+    if (!tile || !Array.isArray(tile.poly) || tile.poly.length < 3) throw new Error(`tile ${t} needs a poly with at least 3 vertices`);
+    nRings += 1 + (tile.holes ? tile.holes.length : 0);
+    nVerts += tile.poly.length;
+    if (tile.holes) for (const h of tile.holes) nVerts += h.length;
+  }
+  if (nVerts > LIMIT_VERTICES) throw new Error(`tiles() returned ${nVerts} vertices; the limit is ${LIMIT_VERTICES}. Try zooming in.`);
+
+  const coords = new Float64Array(nVerts * 2);
+  const ringLen = new Int32Array(nRings);
+  const tileRings = new Int32Array(tiles.length);
+  const cls = new Int32Array(tiles.length);
+  let v = 0, r = 0;
+  const putRing = (ring, what) => {
+    for (const q of ring) { checkPoint(q, what); coords[v++] = q[0]; coords[v++] = q[1]; }
+    ringLen[r++] = ring.length;
+  };
+  for (let t = 0; t < tiles.length; t++) {
+    const tile = tiles[t];
+    putRing(tile.poly, `tile ${t}`);
+    if (tile.holes) for (const h of tile.holes) putRing(h, `a hole of tile ${t}`);
+    tileRings[t] = 1 + (tile.holes ? tile.holes.length : 0);
+    const c = tile.cls ?? 0;
+    cls[t] = Number.isInteger(c) && c >= 0 ? c : 0;
+  }
+
+  const lines = Array.isArray(res.lines) ? res.lines : [];
+  let nLineVerts = 0;
+  for (const l of lines) nLineVerts += l.length;
+  const lineCoords = new Float64Array(nLineVerts * 2);
+  const lineLen = new Int32Array(lines.length);
+  let lv = 0;
+  lines.forEach((l, i) => {
+    for (const q of l) { checkPoint(q, `line ${i}`); lineCoords[lv++] = q[0]; lineCoords[lv++] = q[1]; }
+    lineLen[i] = l.length;
+  });
+
+  return {
+    data: { coords, ringLen, tileRings, cls, lineCoords, lineLen,
+            classes: Number.isInteger(res.classes) ? res.classes : null, count: tiles.length },
+    transfer: [coords.buffer, ringLen.buffer, tileRings.buffer, cls.buffer, lineCoords.buffer, lineLen.buffer],
+  };
+}
+
+self.onmessage = async (e) => {
+  const m = e.data;
+  try {
+    if (m.type === "load") {
+      // Source text is imported as a data: URL. A blob: URL would have the
+      // sandbox's opaque origin, and browsers refuse module loads from those.
+      const url = m.source != null
+        ? "data:text/javascript;charset=utf-8," + encodeURIComponent(m.source)
+        : m.url;
+      mod = await import(url);
+      if (typeof mod.tiles !== "function") throw new Error("the module does not export a tiles() function");
+      const mts = mod.meta && mod.meta.maxTileSize;
+      self.postMessage({
+        id: m.id, ok: true,
+        meta: plainMeta(mod.meta),
+        params: mod.params || {},
+        presets: mod.presets || {},
+        maxTileSize: typeof mts === "function" ? "function" : (typeof mts === "number" ? mts : null),
+      });
+    } else if (m.type === "maxTileSize") {
+      const value = mod.meta.maxTileSize(m.p, m.r);
+      self.postMessage({ id: m.id, ok: true, value });
+    } else if (m.type === "tiles") {
+      const res = await mod.tiles(m.p, m.rect);
+      const { data, transfer } = pack(res);
+      self.postMessage({ id: m.id, ok: true, ...data }, transfer);
+    }
+  } catch (err) {
+    self.postMessage({ id: m.id, ok: false, error: (err && err.message) || String(err) });
+  }
+};
+</script>
+
+<script>
+// ---- Runs in the sandboxed page ---------------------------------------------
+const TIMEOUT = { load: 10000, tiles: 2000, maxTileSize: 2000 };
+const workerURL = URL.createObjectURL(
+  new Blob([document.getElementById("worker-source").textContent], { type: "text/javascript" }));
+
+const modules = new Map(); // key -> { worker, loadMsg, pending: Map(id -> timer) }
+
+function reply(msg, transfer) {
+  window.parent.postMessage(msg, "*", transfer || []);
+}
+
+function startWorker(key, loadMsg) {
+  const worker = new Worker(workerURL);
+  const entry = { worker, loadMsg, pending: new Map() };
+  worker.onmessage = (e) => {
+    const r = e.data;
+    clearTimeout(entry.pending.get(r.id));
+    entry.pending.delete(r.id);
+    const transfer = r.ok && r.coords
+      ? [r.coords.buffer, r.ringLen.buffer, r.tileRings.buffer, r.cls.buffer, r.lineCoords.buffer, r.lineLen.buffer]
+      : [];
+    reply({ key, ...r }, transfer);
+  };
+  worker.onerror = (e) => {
+    e.preventDefault();
+    for (const [id, timer] of entry.pending) {
+      clearTimeout(timer);
+      reply({ key, id, ok: false, error: e.message || "the module's worker failed" });
+    }
+    entry.pending.clear();
+  };
+  modules.set(key, entry);
+  return entry;
+}
+
+function send(entry, key, msg) {
+  const timer = setTimeout(() => {
+    // Too slow: stop the worker, fail everything it was doing, and start a fresh one.
+    entry.worker.terminate();
+    for (const [id, t] of entry.pending) {
+      clearTimeout(t);
+      reply({ key, id, ok: false,
+               error: id === msg.id ? `${msg.type} took longer than ${TIMEOUT[msg.type] / 1000} s and was stopped`
+                                    : "stopped because another call timed out" });
+    }
+    const fresh = startWorker(key, entry.loadMsg);
+    fresh.worker.postMessage({ ...entry.loadMsg, id: -1 }); // reload quietly; replies to id -1 are ignored
+  }, TIMEOUT[msg.type]);
+  entry.pending.set(msg.id, timer);
+  entry.worker.postMessage(msg);
+}
+
+window.addEventListener("message", (e) => {
+  if (e.source !== window.parent) return;
+  const m = e.data;
+  if (!m || typeof m.key !== "string") return;
+  if (m.type === "ping") {
+    reply({ key: "", id: 0, ok: true, ready: true });
+  } else if (m.type === "load") {
+    const old = modules.get(m.key);
+    if (old) old.worker.terminate();
+    const loadMsg = { type: "load", url: m.url, source: m.source };
+    const entry = startWorker(m.key, loadMsg);
+    send(entry, m.key, { ...loadMsg, id: m.id });
+  } else if (m.type === "unload") {
+    const old = modules.get(m.key);
+    if (old) { old.worker.terminate(); modules.delete(m.key); }
+  } else if (m.type === "tiles" || m.type === "maxTileSize") {
+    const entry = modules.get(m.key);
+    if (!entry) { reply({ key: m.key, id: m.id, ok: false, error: "module not loaded" }); return; }
+    send(entry, m.key, m);
+  }
+});
+
+reply({ key: "", id: 0, ok: true, ready: true });
+</script>
+</body>
+</html>
