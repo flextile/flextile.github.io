@@ -13,6 +13,11 @@
       "id": "square-rhombus",
       "file": "tilings/square-rhombus.js",
       "title": "Square Rhombus"
+    },
+    {
+      "id": "pinwheel-1-n",
+      "file": "tilings/pinwheel-1-n.js",
+      "title": "Pinwheel (1, n)"
     }
   ]
 }
