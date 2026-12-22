@@ -295,6 +295,7 @@ async function showGallery() {
   $("detail").hidden = true;
   $("gallery").hidden = false;
   stopDetail();
+  stopListening();
   const m = collection.manifest;
   $("coll-title").textContent = m.title || collection.label;
   $("coll-author").textContent = m.author ? `by ${m.author}` : "";
@@ -415,6 +416,7 @@ function stopDetail() {
   current = null;
   cache.clear(); latest.clear(); failed.clear(); wanted = [];
   resetLive();
+  motion.clear();
 }
 
 async function showDetail(entry, qs) {
@@ -505,6 +507,7 @@ function buildControls(info) {
   const box = $("controls");
   box.replaceChildren();
   controlUpdaters.length = 0;
+  soundUI = null;
   let group = null;
   for (const [key, d] of Object.entries(info.params)) {
     if ((d.group || null) !== group) {
@@ -514,6 +517,7 @@ function buildControls(info) {
     box.append(makeControl(key, d));
   }
   if (!Object.keys(info.params).length) box.append(el("p", "by", "This flextile has no parameters."));
+  if (Object.values(info.params).some(isAnimatable)) box.append(makeSoundControls());
 
   const presets = Object.keys(info.presets || {});
   $("preset-row").hidden = !presets.length;
@@ -575,13 +579,202 @@ function makeControl(key, d) {
   input.min = lo; input.max = hi;
   input.step = d.type === "integer" ? 1 : (d.step ?? (d.type === "angle" ? 0.5 : "any"));
   row.append(lab, input);
-  input.addEventListener("input", () => setValue(key, input.value));
+  let msel = null;
+  if (isAnimatable(d)) {
+    const mrow = el("div", "motion");
+    msel = el("select");
+    msel.title = "Move this parameter by itself";
+    for (const [v, text] of MOTION_OPTIONS) { const o = el("option", null, text); o.value = v; msel.append(o); }
+    msel.value = motion.get(key) || "still";
+    msel.addEventListener("change", () => setMotion(key, msel.value));
+    mrow.append(msel);
+    row.append(mrow);
+  }
+  input.addEventListener("input", () => {
+    // Taking hold of the slider stops this parameter's motion.
+    if (msel && motion.get(key) && motion.get(key) !== "still") { motion.set(key, "still"); msel.value = "still"; }
+    setValue(key, input.value);
+  });
   controlUpdaters.push(() => {
     input.value = current.values[key];
     val.textContent = formatValue(d, current.values[key]);
   });
   controlUpdaters.at(-1)();
   return row;
+}
+
+// ---- Motion: animation and sound --------------------------------------------------
+//
+// Parameters marked animate: true get a menu: still, a slow sweep across their
+// range, or following the bass, mids or treble of a sound source. Motion sets
+// the values every frame and goes through paramsChanged, so it uses live mode.
+
+const MOTION_OPTIONS = [["still", "Still"], ["sweep", "Sweep"],
+                        ["bass", "Follow bass"], ["mid", "Follow mids"], ["treble", "Follow treble"]];
+const SWEEP_SECONDS = 8;
+const BANDS = { bass: [20, 250], mid: [250, 2000], treble: [2000, 8000] };   // Hz
+const motion = new Map();   // param key -> one of the MOTION_OPTIONS values
+let motionStart = 0;
+let motionRunning = false;
+let soundUI = null;
+const audio = { ctx: null, analyser: null, source: null, stream: null, data: null,
+                bands: { bass: 0, mid: 0, treble: 0 },
+                peak: { bass: 0, mid: 0, treble: 0 }, floor: { bass: 1, mid: 1, treble: 1 } };
+
+function isAnimatable(d) {
+  return !!d.animate && (d.type === "number" || d.type === "angle" || d.type === "integer");
+}
+
+function setMotion(key, mode) {
+  motion.set(key, mode);
+  if (mode === "sweep") {
+    // Start the sweep from the current value, so nothing jumps.
+    const d = current.mod.info.params[key];
+    const [lo, hi] = range(d);
+    const f = hi > lo ? (current.values[key] - lo) / (hi - lo) : 0;
+    const phase = Math.acos(Math.min(1, Math.max(-1, 1 - 2 * f))) / (2 * Math.PI);
+    motionStart = performance.now() - phase * SWEEP_SECONDS * 1000;
+  }
+  if (mode in BANDS && !audio.stream) toast("Choose a sound source under Sound");
+  startMotion();
+}
+
+function startMotion() {
+  if (motionRunning) return;
+  motionRunning = true;
+  requestAnimationFrame(motionTick);
+}
+
+function motionTick(now) {
+  if (!current || (![...motion.values()].some((m) => m !== "still") && !audio.stream)) {
+    motionRunning = false;
+    return;
+  }
+  readAudio();
+  updateMeter();
+  const { params } = current.mod.info;
+  const next = { ...current.values };
+  let changed = false;
+  for (const [key, mode] of motion) {
+    if (mode === "still" || !(key in params)) continue;
+    const d = params[key];
+    const [lo, hi] = range(d);
+    const f = mode === "sweep"
+      ? 0.5 - 0.5 * Math.cos(2 * Math.PI * (now - motionStart) / (SWEEP_SECONDS * 1000))
+      : audio.bands[mode];
+    const v = coerce(d, lo + (hi - lo) * f);
+    if (v !== next[key]) { next[key] = v; changed = true; }
+  }
+  if (changed) {
+    current.values = next;
+    paramsChanged();
+  }
+  requestAnimationFrame(motionTick);
+}
+
+async function listen(kind) {
+  stopListening();
+  try {
+    let stream;
+    if (kind === "mic") {
+      stream = await navigator.mediaDevices.getUserMedia(
+        { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    } else {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      stream.getVideoTracks().forEach((t) => t.stop());
+      if (!stream.getAudioTracks().length) {
+        stream.getTracks().forEach((t) => t.stop());
+        toast("No sound was shared. Pick a tab and turn on “Share tab audio”.");
+        return;
+      }
+    }
+    audio.ctx = audio.ctx || new AudioContext();
+    await audio.ctx.resume();
+    audio.analyser = audio.ctx.createAnalyser();
+    audio.analyser.fftSize = 2048;
+    audio.analyser.smoothingTimeConstant = 0.5;
+    audio.data = new Uint8Array(audio.analyser.frequencyBinCount);
+    audio.source = audio.ctx.createMediaStreamSource(stream);
+    audio.source.connect(audio.analyser);   // analysed only, not played again
+    audio.stream = stream;
+    stream.getAudioTracks()[0].addEventListener("ended", stopListening);
+    for (const b of Object.keys(BANDS)) { audio.peak[b] = 0; audio.floor[b] = 1; audio.bands[b] = 0; }
+    updateSoundUI();
+    startMotion();
+  } catch (err) {
+    toast(err && err.name === "NotAllowedError" ? "Permission wasn't given" : `Couldn't listen: ${err.message}`);
+  }
+}
+
+function stopListening() {
+  if (audio.stream) audio.stream.getTracks().forEach((t) => t.stop());
+  if (audio.source) audio.source.disconnect();
+  audio.stream = null; audio.source = null; audio.analyser = null;
+  for (const b of Object.keys(BANDS)) audio.bands[b] = 0;
+  updateSoundUI();
+  updateMeter();
+}
+
+// Band levels between 0 and 1. Each band adapts to its own loudest and quietest
+// recent levels, then rises quickly and falls slowly, so the motion follows the
+// beat without twitching.
+function readAudio() {
+  if (!audio.stream || !audio.analyser) return;
+  audio.analyser.getByteFrequencyData(audio.data);
+  const hzPerBin = audio.ctx.sampleRate / audio.analyser.fftSize;
+  for (const [band, [f0, f1]] of Object.entries(BANDS)) {
+    const b0 = Math.max(1, Math.floor(f0 / hzPerBin));
+    const b1 = Math.min(audio.data.length - 1, Math.ceil(f1 / hzPerBin));
+    let sum = 0;
+    for (let b = b0; b <= b1; b++) sum += audio.data[b];
+    const e = sum / ((b1 - b0 + 1) * 255);
+    audio.peak[band] = Math.max(e, audio.peak[band] * 0.998);
+    audio.floor[band] = Math.min(e, audio.floor[band] + 0.0004);
+    const span = audio.peak[band] - audio.floor[band];
+    const target = span > 0.02 ? Math.min(1, Math.max(0, (e - audio.floor[band]) / span)) : 0;
+    const prev = audio.bands[band];
+    audio.bands[band] = prev + (target - prev) * (target > prev ? 0.5 : 0.1);
+  }
+}
+
+function makeSoundControls() {
+  const box = el("div", "sound");
+  box.append(el("div", "group-title", "Sound"));
+  const row = el("div", "actions");
+  const mic = el("button", null, "Microphone");
+  const tab = el("button", null, "Tab audio");
+  const stop = el("button", null, "Stop");
+  mic.title = "Listen through the microphone";
+  tab.title = "Listen to another browser tab (Chrome: pick the tab and turn on “Share tab audio”)";
+  mic.addEventListener("click", () => listen("mic"));
+  tab.addEventListener("click", () => listen("tab"));
+  stop.addEventListener("click", stopListening);
+  row.append(mic, tab, stop);
+  const meter = el("div", "meter");
+  const bars = {};
+  for (const b of Object.keys(BANDS)) {
+    const bar = el("span");
+    bar.title = b;
+    const fill = el("i");
+    bar.append(fill);
+    meter.append(bar);
+    bars[b] = fill;
+  }
+  box.append(row, meter, el("p", "hint", "Set a parameter to follow the bass, mids or treble, then pick a source."));
+  soundUI = { stop, meter, bars };
+  updateSoundUI();
+  return box;
+}
+
+function updateSoundUI() {
+  if (!soundUI) return;
+  soundUI.stop.disabled = !audio.stream;
+  soundUI.meter.classList.toggle("on", !!audio.stream);
+}
+
+function updateMeter() {
+  if (!soundUI) return;
+  for (const [b, fill] of Object.entries(soundUI.bars)) fill.style.width = `${Math.round(audio.bands[b] * 100)}%`;
 }
 
 function syncControls() { for (const f of controlUpdaters) f(); }

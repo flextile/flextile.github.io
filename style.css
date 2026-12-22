@@ -96,3 +96,13 @@ pre#ft-desc {
   .stage { flex: none; height: 60vh; }
   .panel { width: auto; border-left: none; border-top: 1px solid var(--line); }
 }
+
+/* Motion and sound */
+.row .motion { margin-top: 4px; }
+.row .motion select { width: auto; font-size: 13px; padding: 2px 4px; }
+.sound .actions { margin-top: 4px; }
+.meter { display: flex; gap: 6px; margin: 10px 0 4px; opacity: 0.35; }
+.meter.on { opacity: 1; }
+.meter span { flex: 1; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; position: relative; }
+.meter span i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent); }
+.hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
