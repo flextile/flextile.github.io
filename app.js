@@ -368,9 +368,53 @@ let wanted = [];
 let inFlight = 0;
 let drawQueued = false;
 
+// Live mode. While parameters are changing (a slider being dragged, and later
+// animation or sound), the whole screen is fetched in one request, only one such
+// request is in flight, and the newest values always win. The chunked drawing
+// below is kept for panning and zooming, and takes over again once the values
+// have been still for LIVE_SETTLE_MS. Old and new tiles are never mixed.
+const LIVE_SETTLE_MS = 350;
+let lastParamChange = -Infinity;
+let liveTimer = null;
+const live = { shape: null, key: null, sig: null, inFlight: false, want: null, broken: false };
+
+function resetLive() {
+  live.shape = null; live.key = null; live.sig = null; live.want = null; live.broken = false;
+  // live.inFlight is cleared when its own reply arrives.
+}
+
+function requestLive(rect) {
+  const c = current;
+  const sig = `${c.key}|${[rect.xmin, rect.ymin, rect.xmax, rect.ymax].map((x) => x.toFixed(4)).join(",")}`;
+  live.want = { c, key: c.key, p: c.values, rect, sig };
+  sendLive();
+}
+
+function sendLive() {
+  if (live.inFlight || !live.want) return;
+  const job = live.want;
+  live.want = null;
+  if (job.c !== current || job.sig === live.sig) return;
+  live.inFlight = true;
+  host.call({ type: "tiles", key: job.c.mod.key, p: job.p, rect: job.rect })
+    .then((r) => {
+      if (job.c !== current) return;
+      live.shape = buildShape(r);
+      live.key = job.key;
+      live.sig = job.sig;
+    })
+    .catch(() => {
+      // For example too many tiles for the whole screen at once. Fall back to
+      // chunks, which report their own errors.
+      if (job.c === current) live.broken = true;
+    })
+    .finally(() => { live.inFlight = false; sendLive(); requestDraw(); });
+}
+
 function stopDetail() {
   current = null;
   cache.clear(); latest.clear(); failed.clear(); wanted = [];
+  resetLive();
 }
 
 async function showDetail(entry, qs) {
@@ -552,6 +596,9 @@ function setValue(key, raw) {
 function paramsChanged() {
   current.key = keyOf(current.values);
   current.error = null;
+  lastParamChange = performance.now();
+  clearTimeout(liveTimer);
+  liveTimer = setTimeout(requestDraw, LIVE_SETTLE_MS + 20);   // switch back to chunks when still
   showError(null);
   syncControls();
   scheduleURL();
@@ -640,6 +687,32 @@ function draw() {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.setTransform(dpr * s, 0, 0, -dpr * s, dpr * (W / 2 - view.cx * s), dpr * (H / 2 + view.cy * s));
 
+  // Live mode: one whole-screen request, newest values win, no chunk requests.
+  const changing = !live.broken && performance.now() - lastParamChange < LIVE_SETTLE_MS;
+  if (changing) {
+    requestLive({ xmin: xmin - M, ymin: ymin - M, xmax: xmax + M, ymax: ymax + M, detail: view.width / W });
+    let count = 0;
+    if (live.shape) {
+      drawShape(ctx, live.shape, current.palette, s);
+      count = live.shape.count;
+    } else {
+      // Nothing live yet: show the last chunks drawn, until the first reply arrives.
+      for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
+        const shape = latest.get(`${level}|${i}|${j}`);
+        if (shape) { drawShape(ctx, shape, current.palette, s); count += shape.count; }
+      }
+    }
+    // Live mode is always about one frame behind the slider, which isn't worth
+    // flagging; say "computing" only until the first live picture arrives.
+    $("status").textContent = `${count.toLocaleString()} tiles${live.shape ? "" : " · computing…"}`;
+    return;
+  }
+
+  // Settled. If the live picture matches the current values, draw it underneath
+  // and use it in place of stale chunks while the chunks for these values arrive.
+  const liveFits = !!live.shape && live.key === current.key;
+  if (liveFits) drawShape(ctx, live.shape, current.palette, s);
+
   const missing = [];
   let shown = 0, stale = 0;
   for (let i = i0; i <= i1; i++) {
@@ -651,8 +724,8 @@ function draw() {
         cache.delete(key); cache.set(key, shape);   // keep recently used chunks
       } else {
         if (!failed.has(key)) missing.push({ key, pos, i, j, level, C, d: Math.hypot((i + 0.5) * C - view.cx, (j + 0.5) * C - view.cy) });
-        shape = latest.get(pos);
-        if (shape) stale++;
+        shape = liveFits ? null : latest.get(pos);
+        if (shape || liveFits) stale++;
       }
       if (shape) { drawShape(ctx, shape, current.palette, s); shown += shape.count; }
     }
